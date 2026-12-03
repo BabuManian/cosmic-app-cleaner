@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""App Cleaner: choose which apps show in the app menu. Nothing is uninstalled.
+
+Ticked apps are hidden from the launcher with a small override file in
+~/.local/share/applications (NoDisplay=true). Untick a hidden app to show it
+again. The app itself stays installed and still opens files as before.
+"""
+import configparser
+import os
+import subprocess
+
+HOME = os.path.expanduser("~")
+USER_APPS = os.path.join(HOME, ".local/share/applications")
+DIRS = [
+    USER_APPS,
+    os.path.join(HOME, ".local/share/flatpak/exports/share/applications"),
+    "/var/lib/flatpak/exports/share/applications",
+    "/usr/local/share/applications",
+    "/usr/share/applications",
+]
+# Marks the override files App Cleaner writes, so it can take them back.
+MARK = "X-AppCleaner-Hidden=true"
+SELF = "app-cleaner.desktop"
+
+
+def zenity(*args):
+    return subprocess.run(["zenity", *args], capture_output=True, text=True)
+
+
+def read_entry(path):
+    cp = configparser.RawConfigParser(strict=False, interpolation=None)
+    cp.optionxform = str
+    try:
+        cp.read(path, encoding="utf-8")
+        return dict(cp["Desktop Entry"])
+    except Exception:
+        return None
+
+
+def is_ours(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return MARK in f.read()
+    except OSError:
+        return False
+
+
+def collect():
+    """Every launcher app: (id, name, hidden by us, path of the real entry)."""
+    seen, apps = {}, []
+    for d in DIRS:
+        if not os.path.isdir(d):
+            continue
+        for root, _, files in os.walk(d):
+            for f in files:
+                if not f.endswith(".desktop"):
+                    continue
+                path = os.path.join(root, f)
+                rel = os.path.relpath(path, d).replace("/", "-")
+                if rel == SELF:
+                    continue
+                if rel in seen:
+                    # A copy higher up wins; remember the real entry under our override.
+                    app = seen[rel]
+                    if app and app["ours"] and not app["source"]:
+                        app["source"] = path
+                    continue
+                e = read_entry(path)
+                if not e or e.get("Type", "Application") != "Application":
+                    seen[rel] = None
+                    continue
+                ours = d == USER_APPS and is_ours(path)
+                hidden = e.get("NoDisplay", "").lower() == "true" or e.get("Hidden", "").lower() == "true"
+                only = e.get("OnlyShowIn", "")
+                if (hidden and not ours) or (only and "COSMIC" not in only):
+                    seen[rel] = None
+                    continue
+                app = {"id": rel, "name": e.get("Name", rel), "ours": ours,
+                       "path": path, "source": None}
+                seen[rel] = app
+                apps.append(app)
+    apps.sort(key=lambda a: a["name"].lower())
+    return apps
+
+
+def hide(app):
+    """Write an override that hides the app (copying any user launcher we replace)."""
+    target = os.path.join(USER_APPS, app["id"])
+    with open(app["path"], encoding="utf-8", errors="replace") as src:
+        text = src.read().rstrip("\n")
+    if os.path.abspath(app["path"]) == os.path.abspath(target):
+        # The user's own launcher: keep it, aside, to restore on unhide.
+        os.replace(target, target + ".appcleaner-orig")
+    os.makedirs(USER_APPS, exist_ok=True)
+    out = []
+    in_main = False
+    for line in text.splitlines():
+        if line.strip().startswith("["):
+            if in_main:
+                out += ["NoDisplay=true", MARK]
+            in_main = line.strip() == "[Desktop Entry]"
+        elif in_main and line.split("=", 1)[0].strip() == "NoDisplay":
+            continue
+        out.append(line)
+    if in_main:
+        out += ["NoDisplay=true", MARK]
+    with open(target, "w", encoding="utf-8") as f:
+        f.write("\n".join(out) + "\n")
+
+
+def unhide(app):
+    target = os.path.join(USER_APPS, app["id"])
+    os.remove(target)
+    if os.path.exists(target + ".appcleaner-orig"):
+        os.replace(target + ".appcleaner-orig", target)
+
+
+def main():
+    apps = collect()
+    rows = []
+    for a in apps:
+        rows += ["TRUE" if a["ours"] else "FALSE", a["name"], a["id"]]
+    r = zenity("--list", "--checklist", "--title=App Cleaner",
+               "--text=Tick the apps to hide from the app menu. Untick to show them again.\n"
+               "Nothing gets uninstalled.",
+               "--column=Hide", "--column=App", "--column=ID", "--hide-column=3",
+               "--print-column=3", "--separator=\n", "--width=560", "--height=680", *rows)
+    if r.returncode != 0:
+        return
+    want = {line for line in r.stdout.splitlines() if line}
+    log = []
+    for a in apps:
+        try:
+            if a["id"] in want and not a["ours"]:
+                hide(a)
+                log.append(f"hidden  {a['name']}")
+            elif a["id"] not in want and a["ours"]:
+                unhide(a)
+                log.append(f"shown   {a['name']}")
+        except OSError as err:
+            log.append(f"failed  {a['name']}: {err}")
+    subprocess.run(["update-desktop-database", USER_APPS], capture_output=True)
+    zenity("--info", "--title=App Cleaner", "--width=420",
+           "--text=" + ("\n".join(log) if log else "Nothing changed."))
+
+
+if __name__ == "__main__":
+    main()
